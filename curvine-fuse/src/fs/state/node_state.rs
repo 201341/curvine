@@ -1000,14 +1000,22 @@ impl NodeState {
             rollback
         };
 
-        match self.delete_path(&path, false).await {
-            Ok(_) | Err(FsError::FileNotFound(_)) => (),
-            Err(e) => {
-                if let Err(err) = self.restore_unlink_state(rollback) {
-                    warn!("fs_rmdir ino={} rollback failed: {}", ino, err);
-                }
-                return Err(e.into());
+        let deleted: FuseResult<()> = match self.delete_path(&path, false).await {
+            Ok(_) | Err(FsError::FileNotFound(_)) => Ok(()),
+            Err(FsError::DirNotEmpty(_)) => match self.flush_deferred_deletes(&path).await {
+                Ok(()) => match self.delete_path(&path, false).await {
+                    Ok(_) | Err(FsError::FileNotFound(_)) => Ok(()),
+                    Err(e) => Err(e.into()),
+                },
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e.into()),
+        };
+        if let Err(e) = deleted {
+            if let Err(err) = self.restore_unlink_state(rollback) {
+                warn!("fs_rmdir ino={} rollback failed: {}", ino, err);
             }
+            return Err(e);
         }
 
         self.clear_unlink_state(ino, parent, name)?;
@@ -1021,6 +1029,69 @@ impl NodeState {
         self.invalid_cache(parent, None, INVAL_REASON_RMDIR);
 
         Ok(())
+    }
+
+    /// Paths of children of `dir` whose deferred delete has not yet run.
+    ///
+    /// An `unlink` of a still-open file is deferred to RELEASE; when the closing
+    /// process exits right before `rmdir` of the parent, the kernel posts
+    /// RELEASE asynchronously and `rmdir` can reach the master while the name
+    /// is still there (pjdfstest unlink/14: expected 0, got ENOTEMPTY).
+    pub(crate) fn deferred_delete_children(&self, dir: &Path) -> Vec<(u64, String)> {
+        let prefix = format!("{}/", dir.full_path().trim_end_matches('/'));
+        let tree = self.dir_read();
+        tree.nodes_iter()
+            .filter(|(_, inode)| {
+                inode.is_deleted()
+                    && inode.deferred_delete_path.as_deref().is_some_and(|p| {
+                        p.strip_prefix(&prefix)
+                            .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+                    })
+            })
+            .filter_map(|(ino, inode)| {
+                inode
+                    .deferred_delete_path
+                    .as_ref()
+                    .map(|p| (*ino, p.clone()))
+            })
+            .collect()
+    }
+
+    /// Run deferred deletes whose last handle has closed, waiting briefly for a
+    /// racing RELEASE to drop the remaining handles. Used by `fs_rmdir` when
+    /// the master still reports the directory as non-empty.
+    async fn flush_deferred_deletes(&self, dir: &Path) -> FuseResult<()> {
+        for _attempt in 0..50 {
+            let pending = self.deferred_delete_children(dir);
+            if pending.is_empty() {
+                return Ok(());
+            }
+            let mut progressed = false;
+            for (ino, child_path) in pending {
+                if self.has_open_handles(ino) {
+                    continue;
+                }
+                let Ok(child) = Path::from_str(&child_path) else {
+                    continue;
+                };
+                let deleted = self.delete_path(&child, false).await;
+                match deleted {
+                    Ok(_) | Err(FsError::FileNotFound(_)) => {
+                        let _ = self.complete_deferred_delete(ino, deleted);
+                        progressed = true;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            if !progressed {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+        if self.deferred_delete_children(dir).is_empty() {
+            Ok(())
+        } else {
+            err_fuse!(libc::ENOTEMPTY, "directory still has pending deletes")
+        }
     }
 
     pub async fn deferred_delete_ready(&self, ino: u64) -> FuseResult<bool> {
@@ -2440,6 +2511,72 @@ mod test {
             inode.dir.is_some(),
             "the replacement directory must keep its children map"
         );
+    }
+
+    /// Lists only the direct children of the named directory that still have
+    /// a deferred delete pending.
+    #[test]
+    fn deferred_delete_children_matches_only_direct_pending_children() {
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut conf = ClusterConf::default();
+        conf.fuse.metrics_enabled = false;
+        let fs = UnifiedFileSystem::with_rt(conf, rt).unwrap();
+        let state = NodeState::new(fs).unwrap();
+
+        let dir_ino = {
+            let mut dir = state.dir_write();
+            let mut d = FileStatus::with_name(70, "d".to_string(), true);
+            d.mode = 0o755;
+            d.nlink = 2;
+            dir.lookup(FUSE_ROOT_ID, "d", d, true).unwrap().ino
+        };
+        let other_ino = {
+            let mut dir = state.dir_write();
+            let mut d = FileStatus::with_name(71, "other".to_string(), true);
+            d.mode = 0o755;
+            d.nlink = 2;
+            dir.lookup(FUSE_ROOT_ID, "other", d, true).unwrap().ino
+        };
+        let child_ino = {
+            let mut dir = state.dir_write();
+            dir.lookup(
+                dir_ino,
+                "f",
+                FileStatus::with_name(72, "f".to_string(), false),
+                true,
+            )
+            .unwrap()
+            .ino
+        };
+        let other_child = {
+            let mut dir = state.dir_write();
+            dir.lookup(
+                other_ino,
+                "g",
+                FileStatus::with_name(73, "g".to_string(), false),
+                true,
+            )
+            .unwrap()
+            .ino
+        };
+
+        {
+            let mut dir = state.dir_write();
+            dir.unlink(dir_ino, "f", true).unwrap();
+            dir.unlink(other_ino, "g", true).unwrap();
+        }
+        state.set_deferred_delete_path(child_ino, &Path::from_str("/d/f").unwrap());
+        state.set_deferred_delete_path(other_child, &Path::from_str("/other/g").unwrap());
+
+        let pending = state.deferred_delete_children(&Path::from_str("/d").unwrap());
+        assert_eq!(pending, vec![(child_ino, "/d/f".to_string())]);
+        assert_eq!(
+            state.deferred_delete_children(&Path::from_str("/other").unwrap()),
+            vec![(other_child, "/other/g".to_string())]
+        );
+        assert!(state
+            .deferred_delete_children(&Path::from_str("/d/f").unwrap())
+            .is_empty());
     }
 
     /// `rm_dir` drops the dcache entry before the master delete, so a failed
